@@ -5,9 +5,27 @@ extends Node2D
 # Keyboard (tes di laptop): panah = gerak, Spasi = bom, E = detonator.
 
 const TILE := 56
-const COLS := 15
-const ROWS := 11
-const GRID_ORIGIN := Vector2(220, 52)
+const COLS := 25   # harus ganjil
+const ROWS := 17   # harus ganjil
+const MID_X := 12  # (COLS - 1) / 2
+const MID_Y := 8   # (ROWS - 1) / 2
+const GRID_ORIGIN := Vector2.ZERO
+const OBSTACLE_RATIO := 0.14   # porsi rintangan permanen di dalam arena
+const BLOCK_CHANCE := 0.55     # peluang sel kosong jadi batu hancur
+const SCREEN_W := 1280.0
+const SCREEN_H := 720.0
+
+# bentuk rintangan permanen (acak, dicek agar tidak menutup jalan)
+const SHAPES := [
+	[Vector2i(0, 0)],
+	[Vector2i(0, 0), Vector2i(1, 0)],
+	[Vector2i(0, 0), Vector2i(0, 1)],
+	[Vector2i(0, 0), Vector2i(1, 0), Vector2i(2, 0)],
+	[Vector2i(0, 0), Vector2i(0, 1), Vector2i(0, 2)],
+	[Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)],
+	[Vector2i(0, 0), Vector2i(1, 0), Vector2i(1, 1)],
+	[Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1), Vector2i(1, 1)],
+]
 
 const PLAYER_HALF := 20.0
 const PLAYER_SPEED := 230.0
@@ -18,7 +36,7 @@ const FLAME_TIME := 0.45
 const START_LIVES := 3
 const START_BOMBS := 1
 const START_RANGE := 2
-const ENEMY_COUNT := 3
+const ENEMY_COUNT := 6
 const ITEM_CHANCE := 0.4
 const INVULN_TIME := 2.0
 
@@ -53,42 +71,98 @@ var joy_touch := -1
 var joy_vec := Vector2.ZERO
 var clock := 0.0
 
+var map_seed := 0
+var cam: Camera2D
+var ui: Node2D
+
 
 func _ready() -> void:
 	randomize()
+	cam = Camera2D.new()
+	cam.limit_left = 0
+	cam.limit_top = 0
+	cam.limit_right = COLS * TILE
+	cam.limit_bottom = ROWS * TILE
+	cam.position_smoothing_enabled = true
+	cam.position_smoothing_speed = 10.0
+	add_child(cam)
+	cam.make_current()
+	# lapisan UI: joystick, tombol, dan HUD tetap diam di layar
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	ui = Node2D.new()
+	layer.add_child(ui)
+	ui.draw.connect(_draw_ui)
 	reset()
 
 
 # ---------- Setup ----------
 
-func reset() -> void:
-	grid.clear()
+func reset(new_seed: int = -1) -> void:
+	map_seed = (randi() & 0x7fffffff) if new_seed < 0 else new_seed
+	generate_map(map_seed)
+
 	bombs.clear()
 	flames.clear()
 	items.clear()
+	player_pos = cell_center(Vector2i(1, 1))
+	lives = START_LIVES
+	max_bombs = START_BOMBS
+	bomb_range = START_RANGE
+	has_detonator = false
+	invuln = 0.0
+	kills = 0
+	joy_touch = -1
+	joy_vec = Vector2.ZERO
+	state = State.PLAYING
+	if cam != null:
+		cam.position = player_pos
+		cam.reset_smoothing()
+
+
+# Peta ditentukan sepenuhnya oleh seed (nanti seed ini yang dikirim lewat Bluetooth).
+func generate_map(seed_value: int) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_value
+	grid.clear()
 	enemies.clear()
 	for y in ROWS:
 		var row: Array = []
 		for x in COLS:
-			if x == 0 or y == 0 or x == COLS - 1 or y == ROWS - 1 or (x % 2 == 0 and y % 2 == 0):
-				row.append(1)
-			elif randf() < 0.6:
-				row.append(2)
-			else:
-				row.append(0)
+			row.append(1 if (x == 0 or y == 0 or x == COLS - 1 or y == ROWS - 1) else 0)
 		grid.append(row)
-	# area aman di sekitar titik mulai pemain
-	for c in [Vector2i(1, 1), Vector2i(2, 1), Vector2i(1, 2)]:
-		grid[c.y][c.x] = 0
 
+	# 1) rintangan permanen acak, simetris 4 arah, tidak boleh memutus jalan
+	var target := int((COLS - 2) * (ROWS - 2) * OBSTACLE_RATIO)
+	var placed := 0
+	var attempts := 0
+	while placed < target and attempts < 400:
+		attempts += 1
+		var shape: Array = SHAPES[rng.randi() % SHAPES.size()]
+		var ax := rng.randi_range(1, MID_X)
+		var ay := rng.randi_range(1, MID_Y)
+		placed += try_place_piece(shape, ax, ay)
+
+	# 2) batu yang bisa dihancurkan (juga simetris)
+	for y in range(1, MID_Y + 1):
+		for x in range(1, MID_X + 1):
+			if grid[y][x] != 0:
+				continue
+			if (x == 1 and y == 1) or (x == 2 and y == 1) or (x == 1 and y == 2):
+				continue
+			if rng.randf() < BLOCK_CHANCE:
+				for m in mirrors(Vector2i(x, y)):
+					grid[m.y][m.x] = 2
+
+	# 3) musuh, jauh dari titik mulai pemain
 	var spawned := 0
 	var tries := 0
-	while spawned < ENEMY_COUNT and tries < 500:
+	while spawned < ENEMY_COUNT and tries < 800:
 		tries += 1
-		var c := Vector2i(randi_range(1, COLS - 2), randi_range(1, ROWS - 2))
+		var c := Vector2i(rng.randi_range(1, COLS - 2), rng.randi_range(1, ROWS - 2))
 		if grid[c.y][c.x] == 1:
 			continue
-		if abs(c.x - 1) + abs(c.y - 1) < 8:
+		if abs(c.x - 1) + abs(c.y - 1) < 12:
 			continue
 		grid[c.y][c.x] = 0
 		# beri ruang gerak: buka batu di sekitar titik muncul musuh
@@ -102,16 +176,66 @@ func reset() -> void:
 		enemies.append({"pos": pos, "target": pos, "dir": Vector2i.ZERO})
 		spawned += 1
 
-	player_pos = cell_center(Vector2i(1, 1))
-	lives = START_LIVES
-	max_bombs = START_BOMBS
-	bomb_range = START_RANGE
-	has_detonator = false
-	invuln = 0.0
-	kills = 0
-	joy_touch = -1
-	joy_vec = Vector2.ZERO
-	state = State.PLAYING
+
+func mirrors(c: Vector2i) -> Array:
+	return [
+		c,
+		Vector2i(COLS - 1 - c.x, c.y),
+		Vector2i(c.x, ROWS - 1 - c.y),
+		Vector2i(COLS - 1 - c.x, ROWS - 1 - c.y),
+	]
+
+
+# Coba pasang satu potongan rintangan. Dibatalkan kalau memutus jalan.
+# Mengembalikan jumlah sel rintangan yang bertambah (0 jika gagal).
+func try_place_piece(shape: Array, ax: int, ay: int) -> int:
+	var cells: Array = []
+	for o in shape:
+		var x: int = ax + o.x
+		var y: int = ay + o.y
+		if x < 1 or y < 1 or x > MID_X or y > MID_Y:
+			return 0
+		if x <= 3 and y <= 3:
+			return 0  # area titik mulai pemain harus bebas
+		if grid[y][x] != 0:
+			return 0
+		cells.append(Vector2i(x, y))
+	var all: Array = []
+	for c in cells:
+		for m in mirrors(c):
+			if not all.has(m):
+				all.append(m)
+	for m in all:
+		grid[m.y][m.x] = 1
+	if not map_is_connected():
+		for m in all:
+			grid[m.y][m.x] = 0
+		return 0
+	return all.size()
+
+
+# Semua sel non-rintangan harus terjangkau dari titik mulai.
+# (Batu hancur dianggap bisa dilewati karena bisa dibongkar.)
+func map_is_connected() -> bool:
+	var total := 0
+	for y in ROWS:
+		for x in COLS:
+			if grid[y][x] != 1:
+				total += 1
+	var seen := {}
+	var stack: Array = [Vector2i(1, 1)]
+	seen[Vector2i(1, 1)] = true
+	while not stack.is_empty():
+		var c: Vector2i = stack.pop_back()
+		for d in DIRS:
+			var n: Vector2i = c + d
+			if n.x < 0 or n.y < 0 or n.x >= COLS or n.y >= ROWS:
+				continue
+			if grid[n.y][n.x] == 1 or seen.has(n):
+				continue
+			seen[n] = true
+			stack.append(n)
+	return seen.size() == total
 
 
 # ---------- Koordinat ----------
@@ -177,6 +301,7 @@ func _process(delta: float) -> void:
 	clock += delta
 	if state != State.PLAYING:
 		queue_redraw()
+		ui.queue_redraw()
 		return
 	invuln = maxf(invuln - delta, 0.0)
 
@@ -193,7 +318,9 @@ func _process(delta: float) -> void:
 	check_hits()
 	if state == State.PLAYING and enemies.is_empty():
 		state = State.WIN
+	cam.position = player_pos
 	queue_redraw()
+	ui.queue_redraw()
 
 
 # ---------- Pemain ----------
@@ -254,6 +381,7 @@ func hurt_player() -> void:
 		state = State.OVER
 		return
 	player_pos = cell_center(Vector2i(1, 1))
+	cam.reset_smoothing()
 	invuln = INVULN_TIME
 
 
@@ -410,10 +538,17 @@ func pick_next(e: Dictionary) -> void:
 
 func _draw() -> void:
 	var font := ThemeDB.fallback_font
-	draw_rect(Rect2(Vector2.ZERO, Vector2(1280, 720)), Color("14202b"))
+	draw_rect(Rect2(Vector2.ZERO, Vector2(COLS * TILE, ROWS * TILE)), Color("14202b"))
 
-	for y in ROWS:
-		for x in COLS:
+	# gambar hanya bagian arena yang terlihat di layar
+	var view := Rect2(cam.get_screen_center_position() - Vector2(SCREEN_W, SCREEN_H) * 0.5, Vector2(SCREEN_W, SCREEN_H)).grow(TILE)
+	var x0 := maxi(0, floori(view.position.x / TILE))
+	var x1 := mini(COLS - 1, floori(view.end.x / TILE))
+	var y0 := maxi(0, floori(view.position.y / TILE))
+	var y1 := mini(ROWS - 1, floori(view.end.y / TILE))
+
+	for y in range(y0, y1 + 1):
+		for x in range(x0, x1 + 1):
 			var r := Rect2(cell_origin(Vector2i(x, y)), Vector2(TILE, TILE))
 			var t: int = grid[y][x]
 			if t == 1:
@@ -463,35 +598,40 @@ func _draw() -> void:
 		draw_circle(player_pos + Vector2(-7, -3), 3.0, Color("1e2a38"))
 		draw_circle(player_pos + Vector2(7, -3), 3.0, Color("1e2a38"))
 
-	draw_controls(font)
-	draw_hud(font)
 
+# UI digambar di CanvasLayer sehingga tidak ikut bergeser bersama kamera
+func _draw_ui() -> void:
+	var font := ThemeDB.fallback_font
+	draw_controls(ui, font)
+	draw_hud(ui, font)
 	if state != State.PLAYING:
-		draw_rect(Rect2(Vector2.ZERO, Vector2(1280, 720)), Color(0, 0, 0, 0.6))
+		ui.draw_rect(Rect2(0, 0, SCREEN_W, SCREEN_H), Color(0, 0, 0, 0.6))
 		var msg := "MENANG!" if state == State.WIN else "KALAH"
-		draw_string(font, Vector2(0, 340), msg, HORIZONTAL_ALIGNMENT_CENTER, 1280, 64, Color.WHITE)
-		draw_string(font, Vector2(0, 400), "Ketuk layar untuk main lagi", HORIZONTAL_ALIGNMENT_CENTER, 1280, 28, Color("ffb703"))
+		ui.draw_string(font, Vector2(0, 340), msg, HORIZONTAL_ALIGNMENT_CENTER, SCREEN_W, 64, Color.WHITE)
+		ui.draw_string(font, Vector2(0, 400), "Ketuk layar untuk main lagi", HORIZONTAL_ALIGNMENT_CENTER, SCREEN_W, 28, Color("ffb703"))
 
 
-func draw_controls(font: Font) -> void:
-	draw_circle(JOY_CENTER, JOY_RADIUS, Color(1, 1, 1, 0.10))
-	draw_arc(JOY_CENTER, JOY_RADIUS, 0.0, TAU, 48, Color(1, 1, 1, 0.35), 3.0)
-	draw_circle(JOY_CENTER + joy_vec * JOY_RADIUS * 0.6, 34.0, Color(1, 1, 1, 0.35))
+func draw_controls(ci: CanvasItem, font: Font) -> void:
+	ci.draw_circle(JOY_CENTER, JOY_RADIUS, Color(1, 1, 1, 0.10))
+	ci.draw_arc(JOY_CENTER, JOY_RADIUS, 0.0, TAU, 48, Color(1, 1, 1, 0.35), 3.0)
+	ci.draw_circle(JOY_CENTER + joy_vec * JOY_RADIUS * 0.6, 34.0, Color(1, 1, 1, 0.35))
 
-	draw_circle(BOMB_BTN, BOMB_BTN_R, Color(1, 0.72, 0.01, 0.30))
-	draw_arc(BOMB_BTN, BOMB_BTN_R, 0.0, TAU, 48, Color(1, 0.72, 0.01, 0.8), 4.0)
-	draw_string(font, BOMB_BTN + Vector2(-32, 9), "BOM", HORIZONTAL_ALIGNMENT_LEFT, -1, 26, Color.WHITE)
+	ci.draw_circle(BOMB_BTN, BOMB_BTN_R, Color(1, 0.72, 0.01, 0.30))
+	ci.draw_arc(BOMB_BTN, BOMB_BTN_R, 0.0, TAU, 48, Color(1, 0.72, 0.01, 0.8), 4.0)
+	ci.draw_string(font, BOMB_BTN + Vector2(-32, 9), "BOM", HORIZONTAL_ALIGNMENT_LEFT, -1, 26, Color.WHITE)
 
 	if has_detonator:
-		draw_circle(DET_BTN, DET_BTN_R, Color(0.71, 0.09, 0.62, 0.35))
-		draw_arc(DET_BTN, DET_BTN_R, 0.0, TAU, 48, Color(0.71, 0.09, 0.62, 0.9), 4.0)
-		draw_string(font, DET_BTN + Vector2(-24, 8), "DET", HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
+		ci.draw_circle(DET_BTN, DET_BTN_R, Color(0.71, 0.09, 0.62, 0.35))
+		ci.draw_arc(DET_BTN, DET_BTN_R, 0.0, TAU, 48, Color(0.71, 0.09, 0.62, 0.9), 4.0)
+		ci.draw_string(font, DET_BTN + Vector2(-24, 8), "DET", HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
 
 
-func draw_hud(font: Font) -> void:
+func draw_hud(ci: CanvasItem, font: Font) -> void:
+	ci.draw_rect(Rect2(6, 6, 150, 132), Color(0, 0, 0, 0.35))
 	for i in lives:
-		draw_circle(Vector2(30 + i * 30, 36), 10.0, Color("e63946"))
-	draw_string(font, Vector2(14, 90), "Bom: %d" % max_bombs, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
-	draw_string(font, Vector2(14, 120), "Api: %d" % bomb_range, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
-	draw_string(font, Vector2(1080, 40), "Musuh: %d" % enemies.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
-	draw_string(font, Vector2(1080, 72), "Skor: %d" % kills, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
+		ci.draw_circle(Vector2(26 + i * 30, 30), 10.0, Color("e63946"))
+	ci.draw_string(font, Vector2(14, 78), "Bom: %d" % max_bombs, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
+	ci.draw_string(font, Vector2(14, 108), "Api: %d" % bomb_range, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
+	ci.draw_rect(Rect2(1110, 6, 164, 70), Color(0, 0, 0, 0.35))
+	ci.draw_string(font, Vector2(1122, 34), "Musuh: %d" % enemies.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
+	ci.draw_string(font, Vector2(1122, 62), "Skor: %d" % kills, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
